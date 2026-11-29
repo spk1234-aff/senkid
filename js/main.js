@@ -22,7 +22,7 @@ import { sync, initSync, syncNow, signIn as signInRaw, disconnect, statusText, c
 // renewing the Google token reloads the app: refuse while recording / teaching on the TV, and say why
 const signIn = (o) => { const why = busyNow(undefined, { manual: true }); if (why && !o?.force) { toast(`${why} · ยังไม่ต่อ Google ตอนนี้ (จะต่อให้เองเมื่อว่าง) · ถ้าต้องการต่อเดี๋ยวนี้ ให้หยุดสิ่งที่ทำอยู่ก่อน`, 4000, 'warn'); return; } signInRaw(o); };
 
-export const VERSION = '1.9.97';
+export const VERSION = '1.9.98';
 export const DEV = { name: 'นายศาสตราวุฒิ อาชนะชัย', org: 'กลุ่มสาระการเรียนรู้คณิตศาสตร์ โรงเรียนโซ่พิสัยพิทยาคม' };
 
 class App {
@@ -100,6 +100,16 @@ class App {
         const t = h('div', { class: 'toast keep updbar' }, 'มีเส้นคิดรุ่นใหม่แล้ว', b);
         document.getElementById('toasts').append(t);
       });
+    }
+    // 1.9.98: ปุ่มอัปเดตบนแถบหัวคลังสมุด — ตรวจรุ่นบนเว็บเป็นระยะ ถ้ามีรุ่นใหม่ปุ่มจะเป็นสีเหลืองพร้อมจุดแดง
+    if (location.protocol.startsWith('http')) {
+      const peek = async () => {
+        if (this.updAvail || !navigator.onLine) return;
+        try { const t = await (await fetch('sw.js?peek=' + Date.now(), { cache: 'no-store' })).text(); const v = (t.match(/senkid-([\d.]+)-/) || [])[1];
+          if (v && v !== VERSION) { this.updAvail = v; document.dispatchEvent(new Event('senkid-upd')); } } catch { }
+      };
+      setTimeout(peek, 5000); setInterval(peek, 30 * 60 * 1000);
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') peek(); });
     }
   }
 

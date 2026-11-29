@@ -114,7 +114,14 @@ export class Library {
       for (const c of crumbs(parent)) bc.append(h('span', { class: 'sep' }, '›'), cb(nameOf(c), c));
       titleEl.append(back, h('div', { class: 'tcol' }, bc, h('div', { class: 'trow' }, h('span', { class: 'fdot', style: { background: folderColor(this.folder) } }), h('span', {}, title))), fmb);
     } else titleEl.append(title);
-    const top = h('div', { class: 'lib-top' }, titleEl, h('div', { class: 'search' }, icon('search'), search), imp, add, more);
+    // ปุ่มอัปเดต: แตะเพื่อตรวจ/อัปเดต · มีรุ่นใหม่ = สีเหลือง + จุดแดง
+    const upd = h('button', { class: 'btn sq updbtn' });
+    const paintUpd = () => { const v = this.app.updAvail; upd.className = 'btn sq updbtn' + (v ? ' has' : ''); upd.title = v ? 'มีเส้นคิดรุ่นใหม่ (' + v + ') แตะเพื่ออัปเดต' : 'ตรวจหาอัปเดต';
+      upd.replaceChildren(icon('sync'), ...(v ? [h('span', { class: 'lbl' }, 'อัปเดต'), h('span', { class: 'dot' })] : [])); };
+    paintUpd(); upd.onclick = () => this.app.checkUpdate(upd);
+    if (!this._updL) { this._updL = true; document.addEventListener('senkid-upd', () => this._paintUpd?.()); }
+    this._paintUpd = paintUpd;
+    const top = h('div', { class: 'lib-top' }, titleEl, h('div', { class: 'search' }, icon('search'), search), imp, add, upd, more);
     const mob = h('div', { class: 'mobile-folders' }, fbtn('*', 'ทั้งหมด', 'lib'), ...(inFolder ? [fbtn(this.folder, nameOf(this.folder))] : []), ...this.children(inFolder ? this.folder : '').map(f => fbtn(f, nameOf(f))));
     this.grid = h('div', { class: 'lib-grid' });
     el.append(side, h('div', { class: 'lib-main' }, top, this.backupBanner(), mob, this.grid));
