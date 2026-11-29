@@ -432,7 +432,12 @@ async function deliverPdf(blob, name) {
   const safe = (name || 'สมุด').replace(/[\\/:*?"<>|]+/g, '-').slice(0, 60);
   const file = new File([blob], safe + '.pdf', { type: 'application/pdf' });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: safe }); return; } catch (e) { if (e.name === 'AbortError') return; }
+    try { await navigator.share({ files: [file], title: safe }); return; } catch (e) {
+      if (e.name === 'AbortError') return;
+      // 1.9.99: iPad refuses the share sheet once building the PDF took more than a moment (the tap "expired"), and the
+      // download that followed opened a preview the home-screen app cannot leave: ask for one more tap instead
+      if (e.name === 'NotAllowedError') { const { shareFileDialog } = await import('./ui.js'); await shareFileDialog(file, { title: 'PDF พร้อมแล้ว', sub: 'กดแล้วเลือก "บันทึกไปยังไฟล์" หรือส่งเข้า LINE / AirDrop', label: `บันทึก / แชร์ PDF (${Math.max(0.1, Math.round(blob.size / 1e5) / 10)} MB)` }); return; }
+    }
   }
   const d = new Date(), q = (n) => String(n).padStart(2, '0');
   downloadBlob(blob, `senkid-${d.getFullYear()}${q(d.getMonth() + 1)}${q(d.getDate())}-${q(d.getHours())}${q(d.getMinutes())}.pdf`);

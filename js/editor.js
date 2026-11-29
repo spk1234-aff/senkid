@@ -2713,17 +2713,41 @@ export class Editor {
   async flush() {
     clearTimeout(this.saveT);
     if (!this.dirty.size && !this.nbDirty && !this.deleted.size) return;
-    const pages = [...this.dirty].filter(id => this.nb.pages.includes(id)).map(id => { const p = this.pageMap.get(id); this.trackDeletions(p); return serializePage(p); });
+    const ids = [...this.dirty].filter(id => this.nb.pages.includes(id));
+    const pages = ids.map(id => { const p = this.pageMap.get(id); this.trackDeletions(p); return serializePage(p); });
     this.dirty.clear(); this.nbDirty = false;
     this.nb.updated = Date.now(); this.nb.count = this.nb.pages.length;
-    const nbRec = { ...this.nb };
     try {
+      const nbRec = await this.recForSave();
       await db.savePagesAndNotebook(pages, nbRec);
-      if (this.deleted.size) { const del = [...this.deleted].filter(id => !this.nb.pages.includes(id)); await db.delMany('pages', del); this.deleted.clear(); }
+      this.saveFails = 0;
+      if (this.deleted.size) {
+        const del = [...this.deleted].filter(id => !this.nb.pages.includes(id)); await db.delMany('pages', del); this.deleted.clear();
+        for (const id of del) db.putQuiet('kv', { k: 'sync:base:' + id, v: [] }).catch(() => { }); // 1.9.99: deleted here on purpose (sync must not bring it back as "new")
+      }
       this.coverStale = true;
       if (!this.lastCover || Date.now() - this.lastCover > 8000) { this.lastCover = Date.now(); this.updateCover(); }
       if (this.fileLinked) this.writeLinkedFile(); else this.syncSaveBtn();
-    } catch (err) { console.error(err); toast('บันทึกไม่สำเร็จ: ' + (err?.message || err), 4000, 'warn'); }
+    } catch (err) {
+      console.error(err);
+      // 1.9.99: the pages were taken off the "to save" list before writing: put them back and try again, so a failed write
+      // (storage busy or full) is not silently forgotten until the page is touched again
+      for (const id of ids) this.dirty.add(id); this.nbDirty = true;
+      this.saveFails = (this.saveFails || 0) + 1;
+      if (this.saveFails === 1 || this.saveFails % 6 === 0) toast('บันทึกไม่สำเร็จ: ' + (err?.message || err) + ' · จะลองบันทึกใหม่เอง อย่าเพิ่งปิดแอป', 5000, 'warn');
+      clearTimeout(this.saveT); this.saveT = setTimeout(() => this.flush(), 5000);
+    }
+  }
+  // 1.9.99: the notebook record as this editor would write it, keeping pages that sync brought in while it is open
+  // (added on another device, not in this editor yet) instead of writing them out of the notebook
+  async recForSave() {
+    const nbRec = { ...this.nb };
+    try {
+      const cur = await db.get('notebooks', this.nb.id);
+      const extra = (cur?.pages || []).filter(pid => !this.pageMap.has(pid) && !nbRec.pages.includes(pid));
+      if (extra.length) { const { weave } = await import('./sync.js'); nbRec.pages = weave(nbRec.pages, cur.pages, extra); nbRec.count = nbRec.pages.length; }
+    } catch (e) { console.warn('save merge', e); }
+    return nbRec;
   }
   async updateCover(force) {
     if (!this.coverStale && !force) return;
@@ -2732,7 +2756,7 @@ export class Editor {
     try {
       const c = renderPageTo(document.createElement('canvas'), p, this.paper, 300);
       this.nb.thumb = c.toDataURL('image/jpeg', 0.82);
-      await db.putQuiet('notebooks', { ...this.nb }); // cover only: not a content change
+      await db.putQuiet('notebooks', await this.recForSave()); // cover only: not a content change
     } catch (e) { console.warn(e); }
   }
 

@@ -610,6 +610,15 @@ export class AudioRecorder {
     await db.put('recs', this.meta);
     mr.ondataavailable = (e) => { if (e.data && e.data.size) { this.bytes += e.data.size; this.writes.push(db.addChunk(this.recId, this.seq++, e.data).catch(console.error)); } };
     mr.start(3000);
+    // 1.9.99: the mic going away (USB mic pulled out, iPad ending the capture) used to leave the button showing "recording"
+    // while nothing was recorded: stop cleanly instead, so what was recorded is complete and can be continued as the next part
+    const lost = (why) => { if (this.mr !== mr || this.state === 'idle') return; toast(`${why} · หยุดอัดและบันทึกส่วนที่อัดได้แล้ว · กดไมค์เพื่ออัดต่อเป็นตอนถัดไป`, 9000, 'warn'); this.stop(); };
+    for (const t of stream.getAudioTracks()) t.addEventListener('ended', () => lost('ไมค์หลุดหรือถูกถอด'));
+    mr.addEventListener('error', () => lost('การอัดเสียงขัดข้อง'));
+    // 1.9.99: leaving the app (home button, switching apps) writes out the last seconds of sound and handwriting at once,
+    // so a recording cut short by iPadOS loses almost nothing
+    this.onHide = () => { if (this.mr !== mr || this.state === 'idle' || document.visibilityState !== 'hidden') return; try { mr.requestData(); } catch { } try { this.cam?.mr.requestData(); } catch { } try { const tl = this.app.timeline; if (tl?.active && tl.id === this.recId) tl.save(false).catch(() => { }); } catch { } };
+    document.addEventListener('visibilitychange', this.onHide); addEventListener('pagehide', this.onHide);
     if (this.cam) { const C = this.cam; await db.put('recs', { id: C.id, kind: 'cam', parent: this.recId, nb: ed.nb.id, name: this.meta.name + ' · กล้อง', created: Date.now(), mime: C.mime, done: false, hidden: true }); C.mr.ondataavailable = (e) => { if (e.data && e.data.size) { C.bytes += e.data.size; C.writes.push(db.addChunk(C.id, C.seq++, e.data).catch(console.error)); } }; C.mr.start(3000); this.meta.cam = C.id; this.meta.camShape = prefs.rec.camShape || 'circle'; this.meta.camPos = prefs.rec.camPos || { x: 0.985, y: 0.985 }; this.meta.camSize = prefs.rec.camSize || 150; this.meta.camStageW = ed.stage.clientWidth; await db.put('recs', this.meta); }
     this.state = 'recording'; this.t0 = performance.now(); this.pausedTotal = 0;
     try { this.app.timeline?.start(ed, this.recId); } catch (e) { console.warn('timeline', e); }
@@ -666,8 +675,11 @@ export class AudioRecorder {
   closePanel() { try { this.pan?.ac.close(); } catch { } this.pan = null; this.panel?.remove(); this.panel = null; }
   pause() { if (this.state !== 'recording') return; try { this.mr.pause(); } catch { } try { this.cam?.mr.pause(); } catch { } this.state = 'paused'; this.app.timeline?.pause(); this.pauseAt = performance.now(); this.syncButton(); }
   resume() { if (this.state !== 'paused') return; try { this.mr.resume(); } catch { } try { this.cam?.mr.resume(); } catch { } this.pausedTotal += performance.now() - this.pauseAt; this.state = 'recording'; this.app.timeline?.resume(); this.syncButton(); }
-  async stop() {
+  // 1.9.99: one stop at a time (the mic dropping and a tap on stop could otherwise both finish the same recording)
+  stop() { if (this.state === 'idle') return Promise.resolve(); return this.stopP ||= this._stop().finally(() => { this.stopP = null; }); }
+  async _stop() {
     if (this.state === 'idle') return;
+    if (this.onHide) { document.removeEventListener('visibilitychange', this.onHide); removeEventListener('pagehide', this.onHide); this.onHide = null; }
     const dur = this.elapsed();
     const stopped = new Promise(r => { this.mr.onstop = r; setTimeout(r, 3000); });
     try { if (this.mr.state !== 'inactive') this.mr.stop(); } catch { }
@@ -689,6 +701,37 @@ export class AudioRecorder {
     toast(`บันทึกเสียงลงเครื่องแล้ว (${fmtTime(dur)}) · เล่นย้อนพร้อมลายมือได้ที่ปุ่มส่งออก > เสียงที่อัดในสมุดเล่มนี้`, 3500);
     scheduleBackgroundUpload();
   }
+}
+
+// 1.9.99: a lesson whose recording never reached "stop" (iPad closed the app, battery ran out, the app was swiped away)
+// kept its sound pieces and its handwriting autosave, but stayed "ไม่สมบูรณ์" and could not be played, saved or exported.
+// At launch, finish such recordings from what was stored, so they open like any other lesson. Nothing is deleted.
+export async function recoverUnfinished(app) {
+  let n = 0;
+  try {
+    const all = await db.getAll('recs'), A = app?.audio;
+    const busyIds = new Set([A?.active && A.recId, A?.active && A.cam?.id].filter(Boolean));
+    for (const m of all) {
+      if (m.done || m.kind !== 'audio' || m.drive || busyIds.has(m.id)) continue;
+      const ch = await db.chunksOf(m.id); if (!ch.length) continue;
+      let kv = null, dur = 0; try { kv = await db.get('kv', 'lesson:' + m.id); const mm = kv?.v && /"duration":(\d+)/.exec(String(kv.v).slice(0, 400)); if (mm) dur = +mm[1]; } catch { }
+      if (!dur) dur = ch.length * 3000; // sound is written in 3-second pieces
+      if (Date.now() - (m.created + dur) < 2 * 60e3) continue; // may still be recording in another window
+      const size = ch.reduce((s, c) => s + (c.blob?.size || 0), 0);
+      if (m.cam) { // the teacher-camera track that went with it
+        try {
+          const cm = await db.get('recs', m.cam), cch = cm ? await db.chunksOf(cm.id) : [];
+          if (cm && cch.length) { if (!cm.done) { Object.assign(cm, { duration: dur, size: cch.reduce((s, c) => s + (c.blob?.size || 0), 0), done: true, recovered: Date.now() }); await db.put('recs', cm); } }
+          else { m.camMissing = m.cam; delete m.cam; }
+        } catch { }
+      }
+      Object.assign(m, { duration: dur, size, done: true, recovered: Date.now(), lesson: !!kv || !!m.cam, lessonWhy: kv ? undefined : 'recovered-no-ink' });
+      if (!/ตอนแอปปิด/.test(m.name || '')) m.name = (m.name || 'เสียง') + ' (กู้คืนตอนแอปปิด)';
+      await db.put('recs', m); n++;
+    }
+  } catch (e) { console.warn('recover recordings', e); }
+  if (n) toast(`กู้เสียงที่อัดค้างไว้ ${n} รายการ (แอปปิดระหว่างอัด) · เปิดฟังหรือทำวิดีโอได้ที่คลังวิดีโอ`, 6000);
+  return n;
 }
 
 // after recording: push to Drive and free the space on this device

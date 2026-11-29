@@ -22,7 +22,7 @@ import { sync, initSync, syncNow, signIn as signInRaw, disconnect, statusText, c
 // renewing the Google token reloads the app: refuse while recording / teaching on the TV, and say why
 const signIn = (o) => { const why = busyNow(undefined, { manual: true }); if (why && !o?.force) { toast(`${why} · ยังไม่ต่อ Google ตอนนี้ (จะต่อให้เองเมื่อว่าง) · ถ้าต้องการต่อเดี๋ยวนี้ ให้หยุดสิ่งที่ทำอยู่ก่อน`, 4000, 'warn'); return; } signInRaw(o); };
 
-export const VERSION = '1.9.98';
+export const VERSION = '1.9.99';
 export const DEV = { name: 'นายศาสตราวุฒิ อาชนะชัย', org: 'กลุ่มสาระการเรียนรู้คณิตศาสตร์ โรงเรียนโซ่พิสัยพิทยาคม' };
 
 class App {
@@ -71,6 +71,7 @@ class App {
     catch (e) { console.error(e); prefs.lastOpen = null; savePrefs(); try { await this.openLibrary(); } catch { } toast('เปิดสมุดล่าสุดไม่สำเร็จ จึงกลับมาหน้าแรก', 3500, 'warn'); }
     finally { document.getElementById('boot')?.remove(); }
     if (!prefs.onboarded) this.onboarding();
+    setTimeout(() => import('./recorder.js').then(R => R.recoverUnfinished?.(this)).catch(() => { }), 4000); // 1.9.99: lessons cut short when the app closed mid-recording
     import('./stats.js').then(m => m.startUsageClock(this)).catch(() => { });
     try { await (await import('./youtube.js')).ytHandleRedirect(this); } catch (e) { console.warn('yt', e); }
     initSync(this).catch(e => console.warn('sync init', e)).finally(() => { setTimeout(uploadPendingRecordings, 8000); window.addEventListener('online', () => setTimeout(uploadPendingRecordings, 3000)); });
@@ -96,7 +97,7 @@ class App {
           await this.editor?.flush?.(); location.reload(); return;
         }
         const b = h('button', { class: 'pill prim', style: { height: '40px', marginLeft: '10px', pointerEvents: 'auto' } }, 'อัปเดตเลย');
-        b.onclick = async () => { await this.editor?.flush?.(); location.reload(); };
+        b.onclick = async () => { if (!(await this.safeToReload())) return; await this.editor?.flush?.(); location.reload(); };
         const t = h('div', { class: 'toast keep updbar' }, 'มีเส้นคิดรุ่นใหม่แล้ว', b);
         document.getElementById('toasts').append(t);
       });
@@ -245,7 +246,7 @@ class App {
       h('div', { class: 'sec-t' }, 'หน้าตา'),
       card(
         row('สว่าง / มืด', seg([['light', 'สว่าง'], ['dark', 'มืด'], ['auto', 'ตามระบบ']], prefs.theme, v => { prefs.theme = v; savePrefs(); applyTheme(); if (this.editor) this.editor.need.main = true; })),
-        row('ภาษา / Language', seg([['th', 'ไทย'], ['en', 'English']], prefs.lang === 'en' ? 'en' : 'th', v => { prefs.lang = v; savePrefs(); flushPrefs(); location.reload(); }), 'ตั้งแยกแต่ละเครื่อง'),
+        row('ภาษา / Language', seg([['th', 'ไทย'], ['en', 'English']], prefs.lang === 'en' ? 'en' : 'th', async v => { prefs.lang = v; savePrefs(); flushPrefs(); if (await this.safeToReload('เปลี่ยนภาษา')) { await this.editor?.flush?.(); location.reload(); } }), 'ตั้งแยกแต่ละเครื่อง'),
         h('div', { class: 'row', style: { flexDirection: 'column', alignItems: 'stretch', gap: '8px' } }, h('div', {}, 'ธีมสี'), colorPicker(() => { if (this.editor) this.editor.need.main = true; })),
         row('ฟอนต์ของแอป', (() => { const cur = UI_FONTS.find(f => f[0] === (prefs.uiFont || 'sarabun')) || UI_FONTS[0]; const b = h('button', { class: 'pill sec', style: { height: '42px', fontFamily: familyOf(cur[0]) } }, cur[1], icon('down')); b.onclick = () => this.fontPicker(b); return b; })(), 'ปุ่มและเมนู · ข้อความบนกระดาษไม่เปลี่ยน'),
         row('โหมดนักเรียน', toggle(!!prefs.studentUI, async (v, t) => { if (!v && !(await requireTeacher())) { t?.set?.(true); prefs.studentUI = true; savePrefs(); return; } prefs.studentUI = v; if (v) setUnlocked(false); savePrefs(); refreshEd(); }), (accountRule() && !isTeacherDevice() ? 'เครื่องนี้เป็นเครื่องนักเรียน · โหมดครูเปิดได้เฉพาะเครื่องที่เชื่อม Google ด้วยบัญชีครู' : 'ซ่อนเครื่องมือของครู (ฉายจอ สุ่มชื่อ ม่านบังคำตอบ) ให้แถบเรียบง่าย')),
@@ -468,7 +469,14 @@ class App {
     }
     close = dialog('ฟอนต์ของแอป', list, [{ label: 'ปิด', action: () => { } }], { width: 520 }).close;
   }
+  // 1.9.99: reloading the app cuts a recording or a video being made: say so instead of reloading in the middle
+  async safeToReload(what = 'อัปเดต') {
+    if (this.audio?.active || this.recorder?.active) { toast(`กำลังอัดเสียงอยู่ · หยุดอัดก่อนแล้วจึง${what} (เสียงที่อัดจะได้ไม่ขาด)`, 4000, 'warn'); return false; }
+    try { const q = (await import('./exportq.js')).queueState(); if (q.running || q.pending.length) { toast(`กำลังทำวิดีโออยู่ · รอให้เสร็จก่อนแล้วจึง${what}`, 4000, 'warn'); return false; } } catch { }
+    return true;
+  }
   async checkUpdate(btn) {
+    if (!(await this.safeToReload())) return;
     if (!('serviceWorker' in navigator)) { location.reload(); return; }
     if (!navigator.onLine) { toast('ต้องต่ออินเทอร์เน็ตก่อนจึงจะตรวจหาอัปเดตได้', 3000, 'warn'); return; }
     const bz = busy('กำลังตรวจหาอัปเดต…', 'รุ่นที่ใช้อยู่ ' + VERSION);

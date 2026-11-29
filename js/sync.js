@@ -166,6 +166,17 @@ async function pageIn(p) {
 }
 const nbOut = (nb) => { const { thumb, fileName, fileSavedAt, ...rest } = nb; return { ...rest, thumb }; };
 
+// 1.9.99: has this page ever been on Drive as far as this device knows? (a page file there now, or a sync mark kept here;
+// the editor also marks pages it deletes). A page that was never seen elsewhere is new, not "deleted on another device".
+async function seenPage(pid, rPg) { if (rPg.has(pid)) return true; try { return !!(await db.get('kv', 'sync:base:' + pid)); } catch { return true; } }
+// put `add` into `base` near where they sit in `order` (right after the nearest earlier page that `base` already has)
+export function weave(base, order, add) {
+  const out = base.slice(), want = new Set(add); let prev = null;
+  for (const pid of order || []) { if (want.has(pid) && !out.includes(pid)) out.splice(prev ? out.indexOf(prev) + 1 : 0, 0, pid); if (out.includes(pid)) prev = pid; }
+  for (const pid of add) if (!out.includes(pid)) out.push(pid);
+  return out;
+}
+
 // ---------- the sync itself ----------
 let running = null, again = false, timer = null;
 export function scheduleSync(ms = 6000) { if (!connected()) return; clearTimeout(timer); timer = setTimeout(() => syncNow('auto'), ms); }
@@ -211,9 +222,14 @@ async function doSync(reason) {
         rDel.set(id, { t });
       }
       if (Object.keys(tomb).length) await db.put('kv', { k: 'sync:deleted', v: {} });
+      const deferred = new Set(); // 1.9.99: deleted on another device but open here right now: leave it until it is closed
       for (const [id, d] of rDel) {
         const l = local.get(id);
-        if (l && (l.updated || 0) <= d.t) { await db.deleteNotebook(id); local.delete(id); pulled++; if (id === openId) touchedOpen = true; }
+        if (l && (l.updated || 0) <= d.t) {
+          const cur = await db.get('notebooks', id); // fresh copy: the list read at the start may predate writing done since
+          if (id === openId) deferred.add(id);
+          else if (!cur || (cur.updated || 0) <= d.t) { await db.deleteNotebook(id); local.delete(id); pulled++; }
+        }
         if (rNb.has(id) && rNb.get(id).updated <= d.t) { await remove(rNb.get(id).f.id); rNb.delete(id); }
       }
       // 2) notebooks + pages
@@ -223,14 +239,36 @@ async function doSync(reason) {
         n++; setState('syncing', { progress: `สมุดเล่มที่ ${n} จาก ${ids.size}` });
         const l = local.get(id), r = rNb.get(id);
         const rd = rDel.get(id); if (!l && rd && r && r.updated <= rd.t) continue;
-        let nb, pageList;
+        if (deferred.has(id)) continue;
+        let nb, pageList, mergedRec = null;
         if (r && (!l || r.updated > (l.updated || 0))) { // pull record
           nb = await download(r.f.id); nb.fileSavedAt = l?.fileSavedAt; nb.fileName = l?.fileName;
+          // 1.9.99: pages added on this device that never reached Drive stay, even when the other device's page list is newer
+          // (before, they were deleted below as "removed on another device")
+          if (l) {
+            const rl = new Set(nb.pages || []), add = [];
+            for (const pid of (l.pages || [])) if (!rl.has(pid) && !(await seenPage(pid, rPg))) add.push(pid);
+            if (add.length) { nb.pages = weave(nb.pages || [], l.pages, add); nb.count = nb.pages.length; nb.updated = Math.max(Date.now(), r.updated + 1); mergedRec = nb; }
+          }
           await db.put('notebooks', nb); pulled++;
           if (id === openId) { const same = JSON.stringify(nb.pages) === JSON.stringify(ed.nb.pages); if (same) { ed.nb.name = nb.name; ed.nb.folder = nb.folder; ed.nb.updated = Math.max(ed.nb.updated || 0, nb.updated || 0); } else touchedOpen = true; }
-        } else nb = l;
+        } else {
+          nb = l;
+          // 1.9.99: the reverse case: pages the other device added (already on Drive) that this device has never seen are
+          // merged into the list instead of being deleted from Drive because this device's list is newer
+          if (l && r && (l.updated || 0) > r.updated) {
+            const mine = new Set(l.pages || []), add = [];
+            for (const [pid, rp] of rPg) if (rp.nb === id && !mine.has(pid) && !(await db.get('kv', 'sync:base:' + pid))) add.push(pid);
+            if (add.length) {
+              let order = null; try { order = (await download(r.f.id)).pages; } catch { }
+              nb = { ...l, pages: weave(l.pages || [], order || [...(l.pages || []), ...add], add) }; nb.count = nb.pages.length; nb.updated = Math.max(Date.now(), r.updated + 1, l.updated || 0);
+              await db.put('notebooks', nb); mergedRec = nb; pulled++; if (id === openId) touchedOpen = true;
+            }
+          }
+        }
         pageList = nb.pages || [];
-        if (l && (!r || (l.updated || 0) > r.updated)) { await upload(r?.f.id, `nb-${id}.json`, { kind: 'nb', id, updated: String(l.updated || 0) }, nbOut(l)); pushed++; }
+        if (mergedRec) { await upload(r?.f.id, `nb-${id}.json`, { kind: 'nb', id, updated: String(mergedRec.updated) }, nbOut(mergedRec)); pushed++; }
+        else if (l && (!r || (l.updated || 0) > r.updated)) { await upload(r?.f.id, `nb-${id}.json`, { kind: 'nb', id, updated: String(l.updated || 0) }, nbOut(l)); pushed++; }
         // pages of this notebook
         const lp = new Map((await db.pagesOf(id)).map(p => [p.id, p]));
         const jobs = [];
@@ -282,7 +320,9 @@ async function doSync(reason) {
         // remote pages no longer in the notebook
         for (const [pid, rpg] of rPg) if (rpg.nb === id && !pageList.includes(pid)) { await remove(rpg.f.id); rPg.delete(pid); }
         // local pages no longer in the notebook (removed on another device)
-        for (const pid of lp.keys()) if (!pageList.includes(pid)) await db.del('pages', pid);
+        // 1.9.99: check against the notebook as it is now: a page added here while this sync was running is not "removed"
+        const nowNb = await db.get('notebooks', id).catch(() => null), still = new Set([...pageList, ...(nowNb?.pages || [])]);
+        for (const [pid, pg] of lp) if (!still.has(pid)) { await db.del('pages', pid); db.journal({ pid, nb: id, n: (pg.strokes || []).length, left: 0, why: 'page-removed-elsewhere', dev: 'sync' }); }
       }
       // 3) PDFs referenced by pages
       const need = new Set();
@@ -481,7 +521,7 @@ export async function uploadRecording(blob, name, onProgress, folder = 'คล�
   if (!connected() || !readToken()) throw Object.assign(new Error('auth'), { auth: true });
   const root = await folderId('เส้นคิด', 'root'), dir = await folderId(folder, root);
   onProgress?.('กำลังอัปโหลด…');
-  const r0 = await gfetch(`${UP}/files?uploadType=resumable&fields=id,webViewLink`, { method: 'POST', headers: { 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': blob.type || 'application/octet-stream', 'X-Upload-Content-Length': String(blob.size) }, body: JSON.stringify({ name, parents: [dir] }) });
+  const r0 = await gfetch(`${UP}/files?uploadType=resumable&fields=id,webViewLink,size`, { method: 'POST', headers: { 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': blob.type || 'application/octet-stream', 'X-Upload-Content-Length': String(blob.size) }, body: JSON.stringify({ name, parents: [dir] }) });
   const loc = r0.headers.get('Location'); if (!loc) throw new Error('resumable: no location');
   const tok = readToken();
   // upload in chunks so the progress bar moves and a dropped connection can resume
@@ -497,7 +537,10 @@ export async function uploadRecording(blob, name, onProgress, folder = 'คล�
     if (r.ok) out = await r.json();
     off = end; onProgress?.(`กำลังอัปโหลด… ${Math.round(off / blob.size * 100)}%`, off / blob.size);
   }
-  return out; // {id, webViewLink}
+  // 1.9.99: callers delete the copy on this device after this returns, so Drive must confirm it holds every byte
+  if (!out?.id) throw new Error('Drive ไม่ยืนยันไฟล์ที่ส่ง · ไฟล์ยังอยู่ในเครื่อง');
+  if (out.size != null && +out.size !== blob.size) throw new Error(`Drive ได้รับไฟล์ไม่ครบ (${out.size} จาก ${blob.size} ไบต์) · ไฟล์ยังอยู่ในเครื่อง`);
+  return out; // {id, webViewLink, size}
 }
 export async function driveFileUrl(id) { const r = await gfetch(`${API}/files/${id}?alt=media`); return URL.createObjectURL(await r.blob()); }
 export async function deleteDriveFile(id) { await remove(id); }

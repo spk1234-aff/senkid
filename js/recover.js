@@ -47,7 +47,7 @@ export async function openJournal(app) {
   const nbs = new Map((await db.getAll('notebooks')).map(n => [n.id, n]));
   const list = h('div', { class: 'reclist' });
   if (!j.length) list.append(h('p', { style: { color: 'var(--muted)', textAlign: 'center', padding: '24px 0' } }, 'ยังไม่มีบันทึกการลบเส้น'));
-  const CAUSE = { user: 'ลบบนเครื่องนี้ (ยางลบ / เลิกทำ / ลบที่เลือก)', 'remote-erase': 'เครื่องอื่นลบแล้วซิงค์มา', restore: 'จากการกู้คืน' };
+  const CAUSE = { user: 'ลบบนเครื่องนี้ (ยางลบ / เลิกทำ / ลบที่เลือก)', 'remote-erase': 'เครื่องอื่นลบแล้วซิงค์มา', restore: 'จากการกู้คืน', 'page-removed-elsewhere': 'ทั้งหน้าถูกลบจากเครื่องอื่นแล้วซิงค์มา' };
   for (const e of j) {
     const nb = nbs.get(e.nb); const pno = nb ? nb.pages.indexOf(e.pid) + 1 : 0;
     list.append(h('div', { class: 'item' }, h('div', { class: 'meta' }, h('b', {}, `${when(e.t)} · ${nb?.name || 'สมุด (ถูกลบแล้ว)'} หน้า ${pno || '?'}`), h('div', {}, `หาย ${e.n} ชิ้น · เหลือ ${e.left} · ${CAUSE[e.why] || e.why} · อุปกรณ์ ${e.dev || '?'}`)),

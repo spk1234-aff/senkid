@@ -87,7 +87,7 @@ export function openHub(ed, anchor, page = null) {
       S('แสดง 2 หน้าคู่ (เล่มนี้)', null, toggle(prefs.twoPage && !ed.nb.single, (v) => { ed.nb.single = !v; if (v && !prefs.twoPage) { prefs.twoPage = true; savePrefs(); } ed.saveNb(); ed.relayout(true); })),
       T('หน้าตา'),
       h('div', { class: 'hub-row set', style: { flexDirection: 'column', alignItems: 'stretch' } }, h('div', { class: 'hub-rt' }, h('b', {}, 'ธีมสี')), colorPicker(() => ed.need.main = true)),
-      S('ภาษา / Language', 'ตั้งแยกแต่ละเครื่อง', seg([['th', 'ไทย'], ['en', 'English']], prefs.lang === 'en' ? 'en' : 'th', (v) => { prefs.lang = v; savePrefs(); flushPrefs(); location.reload(); })),
+      S('ภาษา / Language', 'ตั้งแยกแต่ละเครื่อง', seg([['th', 'ไทย'], ['en', 'English']], prefs.lang === 'en' ? 'en' : 'th', async (v) => { prefs.lang = v; savePrefs(); flushPrefs(); if (await (window.senkid?.safeToReload?.('เปลี่ยนภาษา') ?? true)) { await window.senkid?.editor?.flush?.(); location.reload(); } })),
       S('สว่าง / มืด', null, seg([['light', 'สว่าง'], ['dark', 'มืด'], ['auto', 'ตามระบบ']], prefs.theme, (v) => { prefs.theme = v; savePrefs(); applyTheme(); ed.need.main = true; })),
       S('ตำแหน่งแถบเครื่องมือ', null, seg([['top', 'บน'], ['left', 'ซ้าย'], ['right', 'ขวา'], ['bottom', 'ล่าง']], prefs.toolbarPos, (v) => { prefs.toolbarPos = v; savePrefs(); ed.applyPos(); ed.buildToolbar(); })),
       ...(student ? [] : [S('ปุ่มเลือกแบบทีวีบนแถบ', null, seg([['conn', 'เฉพาะตอนต่อทีวี'], ['always', 'แสดงตลอด']], prefs.tvBtn === 'always' ? 'always' : 'conn', (v) => { prefs.tvBtn = v; savePrefs(); ed.buildToolbar(); }))]),
