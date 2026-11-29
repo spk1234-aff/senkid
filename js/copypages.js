@@ -5,7 +5,7 @@ import { renderPageTo } from './render.js';
 
 export async function openCopyPages(ed) {
   const cur = ed.currentPage(); if (!cur) return;
-  const nbs = (await db.getAll('notebooks')).filter(n => n.id !== ed.nb.id).sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  const nbs = (await db.getAll('notebooks')).filter(n => n.id !== ed.nb.id && !n.trash).sort((a, b) => (b.updated || 0) - (a.updated || 0));
   const sel = new Set([cur.id]);
   let dest = null, at = 'end', mode = 'copy';
   // 1) pages of this notebook as small thumbnails with checkboxes

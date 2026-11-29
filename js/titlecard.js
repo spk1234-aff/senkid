@@ -85,7 +85,7 @@ export async function openTitleDesigner(design, { nb = null } = {}) {
   const lines = [0, 1, 2].map(i => { const inp = h('input', { class: 'field', value: d.lines[i] || '', placeholder: ['ชื่อเรื่อง (บรรทัดใหญ่)', 'บรรทัดรอง เช่น ชั้น ม.3 · ครูศาสตราวุฒิ', 'บรรทัดเล็ก เช่น ชื่อโรงเรียน'][i] }); inp.oninput = () => { d.lines[i] = inp.value; redraw(); }; return inp; });
   const bgBox = h('div');
   const pickPage = async () => {
-    const nbs = (await db.getAll('notebooks')).sort((a, b) => (b.updated || 0) - (a.updated || 0));
+    const nbs = (await db.getAll('notebooks')).filter(n => !n.trash).sort((a, b) => (b.updated || 0) - (a.updated || 0));
     const n = nbs.find(x => x.id === (d.page?.nb || nb)) || nbs[0]; if (!n) { toast('ยังไม่มีสมุด', 1500); return; }
     const pages = await db.pagesOf(n.id), map = new Map(pages.map(p => [p.id, p]));
     await new Promise(res => {

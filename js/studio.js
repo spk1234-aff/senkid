@@ -352,14 +352,14 @@ export async function openStudio(app) {
     rec.onstop = async () => {
       await Promise.allSettled(pend);
       if (writer) { try { await writer.close(); } catch { } toast(`บันทึกแล้ว: ${fileName} (${fmtBytes(bytes)})`, 6000); }
-      else { const parts = (await db.chunksOf(idbId)).sort((a, b) => a.seq - b.seq).map(c => c.blob); const blob = new Blob(parts, { type: (mime || 'video/webm').split(';')[0] }); downloadBlob(blob, fileName); await db.deleteRec(idbId).catch(() => { }); toast(`ดาวน์โหลดแล้ว: ${fileName}`, 5000); }
+      else { const parts = (await db.chunksOf(idbId)).sort((a, b) => a.seq - b.seq).map(c => c.blob); const blob = new Blob(parts, { type: (mime || 'video/webm').split(';')[0] }); downloadBlob(blob, fileName); askSaved({ id: idbId, name: fileName, type: blob.type }, blob); }
       if (!recDur) recDur = performance.now() - recStart - pausedMs;
-      if (jk) { fail(); vTrack.stop?.(); micStream?.getAudioTracks().forEach(t => { t.enabled = true; }); micOff = false; if (x.jkPending?.id === idbId) { delete x.jkPending; savePrefs(); } }
+      if (jk) { fail(); vTrack.stop?.(); micStream?.getAudioTracks().forEach(t => { t.enabled = true; }); micOff = false; }
       timer.textContent = fmtTime(recDur) + ' · เสร็จแล้ว'; rec = null; pauseBtn.hidden = true; writer = null; recBtn.classList.remove('on'); recBtn.innerHTML = ''; recBtn.append(icon('mic'), ' เริ่มอัด'); peer?.send({ k: 'rec', on: false });
       try { if (navigator.wakeLock && wl) { wl.release(); wl = null; } } catch { }
     };
     rec.start(2000);
-    if (jk && idbId) { x.jkPending = { id: idbId, name: fileName, type: (mime || 'video/webm').split(';')[0] }; savePrefs(); }
+    if (idbId) { x.unsaved = [...(x.unsaved || []).filter(u => u.id !== idbId), { id: idbId, name: fileName, type: (mime || 'video/webm').split(';')[0], at: Date.now() }]; savePrefs(); } // 1.9.100: every recording kept in the browser (not only จอคิด) is listed until its file is saved
     paintPause();
     recBtn.classList.add('on'); recBtn.innerHTML = ''; recBtn.append(icon('stop'), ' หยุดอัด'); peer?.send({ k: 'rec', on: true });
     try { wl = await navigator.wakeLock?.request('screen'); } catch { }
@@ -407,6 +407,16 @@ export async function openStudio(app) {
   }
   window.addEventListener('beforeunload', (e) => { if (rec) { e.preventDefault(); e.returnValue = ''; } });
 
+  // 1.9.100: after a download, the copy in the browser stays until the teacher confirms the file arrived (Chrome may block
+  // a download that is not started by a tap, and then the video used to be gone)
+  async function forget(u) { await db.deleteRec(u.id).catch(() => { }); x.unsaved = (x.unsaved || []).filter(v => v.id !== u.id); savePrefs(); }
+  function askSaved(u, blob, after) {
+    toast(`ดาวน์โหลดแล้ว: ${u.name}`, 4000);
+    dialog('ได้ไฟล์วิดีโอแล้วหรือยัง', h('p', {}, `ตรวจในโฟลเดอร์ ดาวน์โหลด ว่ามีไฟล์ "${u.name}" แล้ว · ถ้า Chrome ไม่ได้บันทึก (ถูกบล็อก) กด "ดาวน์โหลดอีกครั้ง" · สำเนาในเบราว์เซอร์จะลบเมื่อกด "ได้ไฟล์แล้ว"`),
+      [{ label: 'ดาวน์โหลดอีกครั้ง', action: async () => { const b = blob || new Blob((await db.chunksOf(u.id)).sort((a, c) => a.seq - c.seq).map(c => c.blob), { type: u.type || 'video/webm' }); downloadBlob(b, u.name); return false; } },
+       { label: 'ไว้ทีหลัง' },
+       { label: 'ได้ไฟล์แล้ว', cls: 'prim', flex: 2, action: async () => { await forget(u); } }], { onClose: () => after?.() });
+  }
   async function closeStudio() {
     if (rec && !confirm('กำลังอัดอยู่ จะหยุดและปิดห้องอัดไหม?')) return;
     if (rec) { stopRec(); await new Promise(r => setTimeout(r, 1500)); }
@@ -416,13 +426,16 @@ export async function openStudio(app) {
     location.href = location.pathname.includes('/studio') ? '../' : location.pathname; // back to the main app
   }
   await fillDevices();
-  // a จอคิด recording that never reached "stop" (browser closed or crashed): offer what was recorded
-  if (x.jkPending?.id) {
-    const p = x.jkPending, done = () => { delete x.jkPending; savePrefs(); };
-    const parts = (await db.chunksOf(p.id).catch(() => [])).sort((a, b) => a.seq - b.seq).map(c => c.blob);
-    if (!parts.length) done();
-    else dialog('พบวิดีโอจอคิดที่ยังไม่ได้บันทึก', h('p', {}, `"${p.name}" (${fmtBytes(parts.reduce((n, b) => n + b.size, 0))}) อัดค้างไว้ตอนหน้าต่างถูกปิด จะดาวน์โหลดส่วนที่อัดได้ไหม`),
-      [{ label: 'ทิ้ง', action: async () => { await db.deleteRec(p.id).catch(() => { }); done(); } },
-       { label: 'ดาวน์โหลด', cls: 'prim', flex: 2, action: async () => { downloadBlob(new Blob(parts, { type: p.type || 'video/webm' }), p.name); await db.deleteRec(p.id).catch(() => { }); done(); } }]);
+  // a recording kept in the browser whose file was never confirmed saved (window closed, crashed, or the download was
+  // blocked): offer it again. 1.9.100: the copy is removed only when the teacher says the file is saved (or discards it)
+  if (x.jkPending?.id) { x.unsaved = [...(x.unsaved || []).filter(u => u.id !== x.jkPending.id), x.jkPending]; delete x.jkPending; savePrefs(); } // older single slot
+  for (const u of (x.unsaved || []).slice()) {
+    const parts = (await db.chunksOf(u.id).catch(() => [])).sort((a, b) => a.seq - b.seq).map(c => c.blob);
+    if (!parts.length) { x.unsaved = (x.unsaved || []).filter(v => v.id !== u.id); savePrefs(); continue; }
+    await new Promise(res => { let dl = false; dialog('พบวิดีโอที่ยังไม่ได้บันทึกเป็นไฟล์', h('p', {}, `"${u.name}" (${fmtBytes(parts.reduce((n, b) => n + b.size, 0))}) ยังอยู่ในเบราว์เซอร์ · ดาวน์โหลดก่อน แล้วค่อยกด "ได้ไฟล์แล้ว"`),
+      [{ label: 'ทิ้งวิดีโอนี้', action: async () => { if (!confirm(`ทิ้ง "${u.name}"? ถ้ายังไม่ได้ดาวน์โหลดจะหายถาวร`)) return false; await forget(u); } },
+       { label: 'ไว้ทีหลัง' },
+       { label: 'ดาวน์โหลด', cls: 'prim', flex: 2, action: () => { dl = true; downloadBlob(new Blob(parts, { type: u.type || 'video/webm' }), u.name); } }],
+      { onClose: () => { if (dl) askSaved(u, null, res); else res(); } }); });
   }
 }

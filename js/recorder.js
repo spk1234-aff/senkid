@@ -555,9 +555,10 @@ export class AudioRecorder {
     const b = this.app.editor?.micBtn; if (!b) return;
     b.classList.toggle('mic-live', this.state === 'recording');
     b.classList.toggle('mic-paused', this.state === 'paused');
+    b.classList.toggle('mic-wait', !this.active && !!this.resumeWait);
     b.querySelector('.mt')?.remove();
     if (this.active) b.append(h('span', { class: 'mt' }, fmtTime(this.elapsed())));
-    b.title = this.active ? 'กำลังอัดเสียง' : 'อัดเสียง';
+    b.title = this.active ? 'กำลังอัดเสียง' : this.resumeWait ? 'รอไมค์กลับมาเพื่ออัดต่อ (แตะเพื่อเลือกเอง)' : 'อัดเสียง';
   }
   click(ed, btn) {
     if (this.state === 'idle') return this.start(ed);
@@ -568,7 +569,30 @@ export class AudioRecorder {
     mk('stop', 'หยุดและบันทึกเสียง', () => this.stop(), true);
     const close = popover(btn, box, ed.popOpts());
   }
+  // 1.9.100: after the mic dropped, wait (up to 15 minutes, while this notebook stays open) for the chosen mic to be back
+  // with the app in front, then record on as the next part of the same lesson
+  waitMicBack(ed, prev) {
+    this.resumeWait?.cancel();
+    let on = true, trying = false;
+    const W = {}, iv = setInterval(() => tryNow(), 2000), to = setTimeout(() => cancel(), 15 * 60e3);
+    const cancel = () => { if (!on) return; on = false; clearInterval(iv); clearTimeout(to); navigator.mediaDevices?.removeEventListener?.('devicechange', tryNow); document.removeEventListener('visibilitychange', tryNow); if (this.resumeWait === W) this.resumeWait = null; this.syncButton(); };
+    const tryNow = async () => {
+      if (!on || trying) return;
+      if (this.app.editor !== ed) { cancel(); return; }
+      if (this.state !== 'idle' || this.app.recorder?.active || document.visibilityState !== 'visible') return;
+      trying = true;
+      try {
+        if ((prefs.rec.mic || prefs.rec.micLabel) && !(await resolveMic())) return; // the chosen (external) mic is not back yet
+        cancel(); toast(`ไมค์กลับมาแล้ว · อัดต่อเป็นตอนที่ ${(prev.part || 1) + 1}`, 3500);
+        await this.start(ed, { continues: prev, auto: true });
+      } finally { trying = false; }
+    };
+    W.cancel = cancel; this.resumeWait = W;
+    navigator.mediaDevices?.addEventListener?.('devicechange', tryNow); document.addEventListener('visibilitychange', tryNow);
+    this.syncButton();
+  }
   async start(ed, opts = {}) {
+    this.resumeWait?.cancel(); // the teacher (or the mic coming back) starts recording: stop waiting
     if (typeof MediaRecorder === 'undefined') { toast('เบราว์เซอร์นี้อัดเสียงไม่ได้', 3000, 'warn'); return; }
     // a lesson in this notebook that ended within the last 30 minutes → offer to continue it as the next part
     if (!opts.decided && !opts.continues) {
@@ -606,13 +630,20 @@ export class AudioRecorder {
     }
     const d = new Date();
     this.meta = { id: this.recId, kind: 'audio', name: `${ed.nb.name} · เสียง ${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')} น.`, nb: ed.nb.id, page: ed.currentPage()?.id, created: Date.now(), mime: mr.mimeType || mime || 'audio/webm', duration: 0, size: 0, done: false };
+    if (opts.auto) this.meta.autoCont = 1;
     if (opts.continues) { const pv = opts.continues; this.meta.continues = pv.id; this.meta.part = (pv.part || 1) + 1; this.meta.name = (pv.name || '').replace(/ · ตอนที่ \d+$/, '') + ` · ตอนที่ ${this.meta.part}`; }
     await db.put('recs', this.meta);
     mr.ondataavailable = (e) => { if (e.data && e.data.size) { this.bytes += e.data.size; this.writes.push(db.addChunk(this.recId, this.seq++, e.data).catch(console.error)); } };
     mr.start(3000);
     // 1.9.99: the mic going away (USB mic pulled out, iPad ending the capture) used to leave the button showing "recording"
     // while nothing was recorded: stop cleanly instead, so what was recorded is complete and can be continued as the next part
-    const lost = (why) => { if (this.mr !== mr || this.state === 'idle') return; toast(`${why} · หยุดอัดและบันทึกส่วนที่อัดได้แล้ว · กดไมค์เพื่ออัดต่อเป็นตอนถัดไป`, 9000, 'warn'); this.stop(); };
+    // 1.9.100: …and carry on by itself as the next part as soon as the mic is back (not when it keeps dropping at once)
+    const lost = (why) => {
+      if (this.mr !== mr || this.state === 'idle') return;
+      const prev = this.meta, ed0 = this.app.editor, flaky = prev.autoCont && Date.now() - prev.created < 20e3;
+      toast(`${why} · บันทึกส่วนที่อัดได้แล้ว · ${flaky ? 'ไมค์หลุดซ้ำ กดไมค์เพื่ออัดต่อเอง' : 'เมื่อไมค์กลับมาจะอัดต่อเป็นตอนถัดไปให้เอง'}`, 9000, 'warn');
+      this.stop().then(() => { if (!flaky) this.waitMicBack(ed0, prev); });
+    };
     for (const t of stream.getAudioTracks()) t.addEventListener('ended', () => lost('ไมค์หลุดหรือถูกถอด'));
     mr.addEventListener('error', () => lost('การอัดเสียงขัดข้อง'));
     // 1.9.99: leaving the app (home button, switching apps) writes out the last seconds of sound and handwriting at once,
@@ -648,7 +679,7 @@ export class AudioRecorder {
   // ---- live status panel: time, mic level, camera, free space; warns when the mic goes quiet ----
   openPanel(ed, stream) {
     this.closePanel();
-    try { const ac = new (window.AudioContext || window.webkitAudioContext)(); const src = ac.createMediaStreamSource(stream), an = ac.createAnalyser(); an.fftSize = 512; src.connect(an); this.pan = { ac, an, buf: new Float32Array(an.fftSize) }; } catch { this.pan = null; }
+    try { const ac = new (window.AudioContext || window.webkitAudioContext)(); const src = ac.createMediaStreamSource(stream), an = ac.createAnalyser(); an.fftSize = 512; src.connect(an); ac.resume?.().catch(() => { }); this.pan = { ac, an, buf: new Float32Array(an.fftSize) }; } catch { this.pan = null; }
     const lvl = h('div', { class: 'lv' }, h('i'));
     this.panel = h('div', { class: 'recpanel', 'data-nomirror': '1' },
       h('span', { class: 'dot' }), h('b', { class: 'tm' }, '0:00'),
@@ -663,7 +694,7 @@ export class AudioRecorder {
     const P = this.panel; if (!P) return;
     P.querySelector('.tm').textContent = fmtTime(this.elapsed());
     P.classList.toggle('paused', this.state === 'paused');
-    if (this.pan && this.state === 'recording') {
+    if (this.pan && this.state === 'recording' && this.pan.ac.state === 'running') { // (started without a tap the meter may stay off: no false "mic is quiet" warning)
       this.pan.an.getFloatTimeDomainData(this.pan.buf); let peak = 0; for (let i = 0; i < this.pan.buf.length; i++) peak = Math.max(peak, Math.abs(this.pan.buf[i]));
       P.querySelector('.lv i').style.width = Math.min(100, Math.round(peak * 220)) + '%';
       if (peak > 0.015) { this.quietSince = performance.now(); if (this.quietWarned) { this.quietWarned = false; P.classList.remove('quiet'); } }
@@ -873,7 +904,7 @@ export function chainOf(m, recs) {
 }
 // delete a clip everywhere (this device, Google Drive, its camera track, its lesson ink); asks first
 export async function deleteRecording(m, { ask = true } = {}) {
-  if (ask && !(await confirmBox('ลบคลิปนี้?', m.drive ? 'จะลบออกจาก Google Drive ด้วย กู้คืนไม่ได้' : 'ลบแล้วกู้คืนไม่ได้', { ok: 'ลบ', danger: true }))) return false;
+  if (ask && !(await confirmBox('ลบคลิปนี้?', m.drive ? 'ไฟล์บน Google Drive จะย้ายไปถังขยะของ Drive (กู้คืนได้ใน 30 วันที่ drive.google.com > ถังขยะ)' : 'คลิปนี้อยู่ในเครื่องนี้เท่านั้น ลบแล้วกู้คืนไม่ได้', { ok: 'ลบ', danger: true }))) return false;
   if (m.drive) { try { await deleteDriveFile(m.drive); } catch (e) { toast('ลบจาก Drive ไม่ได้: ' + e.message, 3000, 'warn'); return false; } }
   if (m.drive) { const v = (await db.get('kv', 'sync:recdel'))?.v || {}; v[m.id] = Date.now(); await db.put('kv', { k: 'sync:recdel', v }); scheduleSync(3000); }
   await db.deleteRec(m.id);

@@ -251,7 +251,7 @@ async function doSync(reason) {
             if (add.length) { nb.pages = weave(nb.pages || [], l.pages, add); nb.count = nb.pages.length; nb.updated = Math.max(Date.now(), r.updated + 1); mergedRec = nb; }
           }
           await db.put('notebooks', nb); pulled++;
-          if (id === openId) { const same = JSON.stringify(nb.pages) === JSON.stringify(ed.nb.pages); if (same) { ed.nb.name = nb.name; ed.nb.folder = nb.folder; ed.nb.updated = Math.max(ed.nb.updated || 0, nb.updated || 0); } else touchedOpen = true; }
+          if (id === openId) { const same = JSON.stringify(nb.pages) === JSON.stringify(ed.nb.pages); if (same) { ed.nb.name = nb.name; ed.nb.folder = nb.folder; ed.nb.updated = Math.max(ed.nb.updated || 0, nb.updated || 0); if (nb.trash && !ed.nb.trash) toast('สมุดเล่มนี้ถูกย้ายไปถังขยะจากเครื่องอื่น · ยังเขียนต่อได้ กู้คืนได้ที่ถังขยะในคลังสมุด', 6000, 'warn'); if (nb.trash) ed.nb.trash = nb.trash; else delete ed.nb.trash; } else touchedOpen = true; }
         } else {
           nb = l;
           // 1.9.99: the reverse case: pages the other device added (already on Drive) that this device has never seen are
@@ -543,5 +543,9 @@ export async function uploadRecording(blob, name, onProgress, folder = 'คล�
   return out; // {id, webViewLink, size}
 }
 export async function driveFileUrl(id) { const r = await gfetch(`${API}/files/${id}?alt=media`); return URL.createObjectURL(await r.blob()); }
-export async function deleteDriveFile(id) { await remove(id); }
+// 1.9.100: clips the teacher deletes go to the Google Drive trash (recoverable there for 30 days), not deleted for good
+export async function deleteDriveFile(id) {
+  try { await gfetch(`${API}/files/${id}?fields=id`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: true }) }); }
+  catch (e) { if (!/404/.test(e.message) && e.status !== 404) throw e; }
+}
 export async function gfetchBlob(id, type) { const r = await gfetch(`${API}/files/${id}?alt=media`); const b = await r.blob(); return type && b.type !== type ? new Blob([b], { type }) : b; }

@@ -7,6 +7,7 @@ import { PAPERS } from './render.js';
 import { isMathBg, mathPaperDialog, describe as describeMath } from './papers.js';
 import * as db from './db.js';
 
+const TRASH_DAYS = 30;
 const COVERS = ['#2F5BEA', '#1E9E5A', '#D9622B', '#7A4BD6', '#C2407A', '#0F8A7E', '#4A4E57', '#B8860B'];
 const FCOLORS = ['#4F7DF3', '#2BB673', '#F08A3E', '#9B6BE8', '#E0559B', '#1FA9A0', '#E3B341', '#7C828C'];
 // Folders nest by path: "ม.6/เทอม 2/ความน่าจะเป็น". A notebook stores its folder's full path.
@@ -28,7 +29,39 @@ export class Library {
   constructor(app) { this.app = app; this.folder = '*'; this.q = ''; this.el = h('div', { class: 'lib' }); }
   async mount(parent) { parent.append(this.el); await this.load(); }
   destroy() { this.el.remove(); }
-  async load() { this.nbs = await db.getAll('notebooks'); this.render(); }
+  async load() {
+    const all = await db.getAll('notebooks');
+    // 1.9.100: ถังขยะ — a deleted notebook stays 30 days (on every device, through sync) before it is removed for good
+    const old = all.filter(n => n.trash && Date.now() - n.trash > TRASH_DAYS * 864e5);
+    for (const n of old) { try { await db.deleteNotebook(n.id); } catch (e) { console.warn('trash purge', e); } }
+    this.nbs = all.filter(n => !n.trash); this.trashNbs = all.filter(n => n.trash && !old.includes(n)).sort((a, b) => b.trash - a.trash);
+    this.render();
+  }
+  async toTrash(n) {
+    n.trash = Date.now(); await db.put('notebooks', n);
+    if ((prefs.tabs || []).includes(n.id)) { prefs.tabs = prefs.tabs.filter(x => x !== n.id); savePrefs(); }
+    await this.load();
+    toast(`ย้าย "${n.name}" ไปถังขยะแล้ว · กู้คืนได้ภายใน ${TRASH_DAYS} วัน`, 4000);
+  }
+  // the trash: restore or remove for good
+  openTrash() {
+    const list = h('div', { class: 'reclist' });
+    const dg = dialog('ถังขยะ', h('div', {}, h('p', { class: 'sub', style: { marginTop: 0 } }, `สมุดที่ลบจะอยู่ที่นี่ ${TRASH_DAYS} วันแล้วจึงหายไปเอง (ทุกเครื่องที่ซิงก์)`), list), [{ label: 'ปิด', cls: 'prim' }], { width: 620 });
+    const paint = () => {
+      list.innerHTML = '';
+      if (!this.trashNbs.length) { list.append(h('p', { style: { color: 'var(--muted)', textAlign: 'center', padding: '24px 0' } }, 'ถังขยะว่าง')); return; }
+      for (const n of this.trashNbs) {
+        const left = Math.max(1, Math.ceil(TRASH_DAYS - (Date.now() - n.trash) / 864e5));
+        const back = h('button', { class: 'pill prim', style: { height: '38px', padding: '0 12px' } }, icon('back'), 'กู้คืน');
+        back.onclick = async () => { delete n.trash; await db.put('notebooks', n); await this.load(); paint(); toast(`กู้คืน "${n.name}" แล้ว`, 2500); };
+        const kill = h('button', { class: 'btn sq', title: 'ลบถาวร' }, icon('trash'));
+        kill.onclick = async () => { if (!(await confirmBox(`ลบ "${n.name}" ถาวร?`, 'ลบแล้วกู้คืนไม่ได้ (ยกเว้นจากไฟล์สำรองบน Drive)', { ok: 'ลบถาวร', danger: true }))) return; const bz = busy('กำลังลบสมุด…', n.name); try { await db.deleteNotebook(n.id); } finally { bz.done(); } await this.load(); paint(); };
+        list.append(h('div', { class: 'item' }, icon('pages'), h('div', { class: 'meta' }, h('b', {}, n.name), h('div', {}, `ลบเมื่อ ${fmtDate(n.trash)} · ${n.count || n.pages?.length || 1} หน้า · หายไปเองในอีก ${left} วัน`)), back, kill));
+      }
+    };
+    paint();
+    return dg;
+  }
 
   folders() {
     const set = new Set();
@@ -72,6 +105,7 @@ export class Library {
       const fm = h('button', { class: 'fold', style: { color: 'var(--muted)' } }, icon('edit'), 'จัดการโฟลเดอร์นี้');
       fm.onclick = () => this.folderMenu(fm, this.folder); side.querySelector('.folders').append(fm);
     }
+    if (this.trashNbs?.length) { const tb = h('button', { class: 'fold', style: { color: 'var(--muted)' } }, icon('trash'), h('span', { class: 'fl' }, 'ถังขยะ'), h('span', { class: 'n' }, String(this.trashNbs.length))); tb.onclick = () => this.openTrash(); side.querySelector('.folders').append(tb); }
     const st = h('button', { class: 'fold' }, icon('gear'), 'ตั้งค่า'); st.onclick = () => this.app.openSettings();
     const hp = h('button', { class: 'fold' }, icon('help'), 'วิธีใช้'); hp.onclick = () => this.app.openHelp();
     const mode = h('div', { class: 'modesw' }, h('div', { class: 'lbl' }, 'ใช้งานแบบ'),
@@ -95,6 +129,7 @@ export class Library {
       { icon: 'download', label: 'สำรองสมุดทั้งหมด', action: () => this.app.exportNotebooks(this.nbs.map(n => n.id)) },
       { icon: 'folder', label: 'เปิดไฟล์สมุด / ไฟล์สำรอง', action: () => this.app.openFile() },
       { icon: 'film', label: prefs.studentUI ? 'เสียงที่อัดไว้' : 'คลังวิดีโอ', action: () => this.app.openRecordings() },
+      { icon: 'trash', label: 'ถังขยะ', right: this.trashNbs?.length ? String(this.trashNbs.length) : '', action: () => this.openTrash() },
       '-',
       { icon: 'gear', label: 'ตั้งค่า', action: () => this.app.openSettings() },
       { icon: 'user', label: prefs.studentUI ? 'เปลี่ยนเป็นโหมดครู' : 'เปลี่ยนเป็นโหมดนักเรียน', action: async () => { if (prefs.studentUI && !(await requireTeacher())) return; prefs.studentUI = !prefs.studentUI; if (prefs.studentUI) setUnlocked(false); savePrefs(); this.render(); } },
@@ -131,6 +166,7 @@ export class Library {
   // reminder: everything lives only on this device, so nudge a backup once a week
   backupBanner() {
     const now = Date.now(), last = prefs.lastBackup || 0, newest = Math.max(0, ...this.nbs.map(n => n.updated || 0));
+    if (connected()) return ''; // 1.9.100: synced to Google Drive (daily backup there): no iCloud reminder
     if (!this.nbs.length || newest <= last || now - last < 7 * 864e5 || now < (prefs.backupSnooze || 0)) return '';
     const days = last ? Math.floor((now - last) / 864e5) : null;
     const go = h('button', { class: 'pill prim' }, icon('download'), 'สำรองตอนนี้');
@@ -215,7 +251,7 @@ export class Library {
       { icon: 'copy', label: 'ทำสำเนา', action: () => this.duplicate(n) },
       { icon: 'save', label: 'บันทึกเป็นไฟล์ในเครื่อง', action: () => this.app.saveNotebookToFile(n) },
       '-',
-      { icon: 'trash', label: 'ลบสมุด', danger: true, action: async () => { if (await confirmBox(`ลบ "${n.name}"?`, 'ลบแล้วกู้คืนไม่ได้ ถ้ายังไม่แน่ใจให้สำรองไว้ก่อน', { ok: 'ลบสมุด', danger: true })) { const bz = busy('กำลังลบสมุด…', n.name); try { await db.deleteNotebook(n.id); } finally { bz.done(); } await this.load(); toast('ลบสมุดแล้ว'); } } },
+      { icon: 'trash', label: 'ลบสมุด', danger: true, action: async () => { if (await confirmBox(`ลบ "${n.name}"?`, `สมุดจะอยู่ในถังขยะ ${TRASH_DAYS} วัน กู้คืนได้ระหว่างนั้น`, { ok: 'ย้ายไปถังขยะ', danger: true })) await this.toTrash(n); } },
     ]);
   }
   async newFolder(parent = '') {
@@ -231,7 +267,7 @@ export class Library {
   // rename / move a folder = rewrite the path prefix of the folder, its sub-folders and every notebook under them
   async renamePath(from, to) {
     if (from === to || isUnder(to, from)) return;
-    for (const n of this.nbs) if (isUnder(n.folder || '', from)) { n.folder = to + (n.folder.slice(from.length)); await db.put('notebooks', n); }
+    for (const n of [...this.nbs, ...(this.trashNbs || [])]) if (isUnder(n.folder || '', from)) { n.folder = to + (n.folder.slice(from.length)); await db.put('notebooks', n); }
     prefs.folders = [...new Set((prefs.folders || []).map(f => isUnder(f, from) ? to + f.slice(from.length) : f))];
     const fc = { ...(prefs.folderColors || {}) }; for (const k of Object.keys(fc)) if (isUnder(k, from)) { fc[to + k.slice(from.length)] = fc[k]; delete fc[k]; }
     prefs.folderColors = fc;
@@ -258,7 +294,7 @@ export class Library {
       { icon: 'trash', label: 'ลบโฟลเดอร์ (สมุดข้างในไม่หาย)', danger: true, action: async () => {
         const kids = this.children(f).length, n = this.nbsIn(f, true).length, parent = parentOf(f);
         if (!(await confirmBox(`ลบโฟลเดอร์ "${nameOf(f)}"?`, `${n ? `สมุด ${n} เล่ม` : 'ไม่มีสมุด'}${kids ? ` และโฟลเดอร์ย่อย ${kids} โฟลเดอร์` : ''} จะย้ายออกมาไว้${parent ? 'ใน "' + nameOf(parent) + '"' : 'หน้าแรก'} ไม่ถูกลบ`, { ok: 'ลบโฟลเดอร์', danger: true }))) return;
-        for (const n of this.nbs) if (isUnder(n.folder || '', f)) { n.folder = n.folder === f ? parent : (parent ? parent + SEP : '') + n.folder.slice(f.length + 1); await db.put('notebooks', n); }
+        for (const n of [...this.nbs, ...(this.trashNbs || [])]) if (isUnder(n.folder || '', f)) { n.folder = n.folder === f ? parent : (parent ? parent + SEP : '') + n.folder.slice(f.length + 1); await db.put('notebooks', n); }
         prefs.folders = [...new Set((prefs.folders || []).filter(x => x !== f).map(x => isUnder(x, f) ? (parent ? parent + SEP : '') + x.slice(f.length + 1) : x))];
         const fc = { ...(prefs.folderColors || {}) }; delete fc[f]; prefs.folderColors = fc; savePrefs();
         this.folder = parent || '*'; this.render(); } },

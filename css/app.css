@@ -356,6 +356,9 @@ video.preview{width:100%;max-height:44vh;border-radius:12px;background:#000;marg
 .btn.mic-live{background:var(--rec)!important;color:#fff!important;width:auto!important;padding:0 12px 0 8px;gap:6px}
 .btn.mic-live svg{animation:blink 1s steps(2) infinite}
 .btn.mic-paused{background:#9A3B3E!important;color:#fff!important;width:auto!important;padding:0 12px 0 8px;gap:6px}
+/* 1.9.100: waiting for the mic to come back to record on */
+.btn.mic-wait{background:#E3A008!important;color:#fff!important}
+.btn.mic-wait svg{animation:blink 1.4s steps(2) infinite}
 .btn .mt{font-variant-numeric:tabular-nums;font-size:20px;font-weight:700}
 .reclist .item>svg.i{color:var(--muted)}
 

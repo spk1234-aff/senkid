@@ -22,7 +22,7 @@ import { sync, initSync, syncNow, signIn as signInRaw, disconnect, statusText, c
 // renewing the Google token reloads the app: refuse while recording / teaching on the TV, and say why
 const signIn = (o) => { const why = busyNow(undefined, { manual: true }); if (why && !o?.force) { toast(`${why} · ยังไม่ต่อ Google ตอนนี้ (จะต่อให้เองเมื่อว่าง) · ถ้าต้องการต่อเดี๋ยวนี้ ให้หยุดสิ่งที่ทำอยู่ก่อน`, 4000, 'warn'); return; } signInRaw(o); };
 
-export const VERSION = '1.9.99';
+export const VERSION = '1.9.100';
 export const DEV = { name: 'นายศาสตราวุฒิ อาชนะชัย', org: 'กลุ่มสาระการเรียนรู้คณิตศาสตร์ โรงเรียนโซ่พิสัยพิทยาคม' };
 
 class App {
@@ -60,6 +60,7 @@ class App {
     try { if (navigator.storage?.persist) await navigator.storage.persist(); } catch { }
     // continue where the user left off
     let last = prefs.lastOpen && await db.get('notebooks', prefs.lastOpen).catch(() => null);
+    if (last?.trash) last = null; // 1.9.100: moved to the trash (maybe on another device)
     // crash guard: if the app closed itself while reopening this notebook last time (iPad out of memory),
     // start at the library instead of crashing again in a loop
     const BK = 'senkid.bootOpen';
@@ -125,6 +126,7 @@ class App {
   }
   async openNotebook(id) {
     const nb = await db.get('notebooks', id); if (!nb) { toast('ไม่พบสมุด'); return; }
+    if (nb.trash) { toast(`"${nb.name}" อยู่ในถังขยะ · กู้คืนได้ที่ ถังขยะ ในคลังสมุด`, 3500, 'warn'); prefs.tabs = (prefs.tabs || []).filter(x => x !== id); savePrefs(); if (!this.editor) await this.openLibrary(); return; }
     // show a loading message if opening takes more than a moment
     let bz = null; const bzT = setTimeout(() => { bz = busy('กำลังเปิดสมุด…', `${nb.name} · ${nb.count || nb.pages?.length || 1} หน้า`); }, 200);
     const endBz = () => { clearTimeout(bzT); bz?.done(); bz = null; };
@@ -139,7 +141,7 @@ class App {
     prefs.lastOpen = id;
     // tabs (Goodnotes-style): remember open notebooks
     prefs.tabs = (prefs.tabs || []).filter(x => x !== id); prefs.tabs.push(id); prefs.tabs = prefs.tabs.slice(-8); savePrefs();
-    const all = await db.getAll('notebooks'); const names = new Map(all.map(n => [n.id, n.name]));
+    const all = (await db.getAll('notebooks')).filter(n => !n.trash); const names = new Map(all.map(n => [n.id, n.name]));
     prefs.tabs = prefs.tabs.filter(x => names.has(x)); this.tabNames = names;
     this.library?.destroy();
     this.root.innerHTML = '';
